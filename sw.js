@@ -1,7 +1,11 @@
-const CACHE_NAME = "spoken-studio-cache-v8";
+const CACHE_NAME = "spoken-studio-cache-v18";
 const PRECACHE_URLS = [
   "./",
   "./index.html",
+  "./sentences-data.js",
+  "./micro-data.js",
+  "./dialogues-data.js",
+  "./speeches-data.js",
   "./manifest.json",
   "./apple-touch-icon.png",
   "./icon-192.png",
