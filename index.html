@@ -2259,14 +2259,12 @@
       content: "";
       position: absolute;
       inset: 0;
-      background: radial-gradient(circle at 50% 42%, rgba(99, 102, 241, 0.26), transparent 56%);
-      opacity: 0.45;
+      background: radial-gradient(circle at 50% 42%, rgba(99, 102, 241, 0.24), transparent 56%);
+      opacity: 0.42;
       pointer-events: none;
-      transition: opacity 0.4s ease;
     }
     .commute-box.is-playing::before {
-      opacity: 0.9;
-      animation: commutePulse 4.8s ease-in-out infinite alternate;
+      opacity: 0.78;
     }
     @keyframes commutePulse {
       0% { transform: scale(0.95); opacity: 0.65; }
@@ -2497,9 +2495,8 @@
       gap: 10px;
       padding: 12px;
       border-radius: 18px;
-      background: rgba(15, 23, 42, 0.44);
+      background: rgba(15, 23, 42, 0.56);
       border: 1px solid rgba(255, 255, 255, 0.10);
-      backdrop-filter: blur(10px);
     }
     .commute-seg-row {
       display: flex;
@@ -3608,8 +3605,8 @@
           </div>
 
           <div class="commute-bg-note">
-            <span id="commuteKeepAliveStatus">锁屏控制：已就绪（离线静音保活）</span>
-            <span title="iOS 系统限制：离线 speechSynthesis 在锁屏/切后台时可能被静音，可利用锁屏卡片控歌或保持屏幕常亮">iOS 后台提示 ⓘ</span>
+            <span id="commuteKeepAliveStatus">播放引擎：iOS 兼容模式（无音频冲突）</span>
+            <span title="iOS 系统限制：网页离线 speechSynthesis 仅支持前台/常亮播放，后台/锁屏会被系统挂起">后台说明 ⓘ</span>
           </div>
         </div>
       </div>
@@ -7368,77 +7365,22 @@
 
     let commuteSession = 0;
     let commuteStepTimer = null;
+    let commuteWatchdogTimer = null;
+    let commuteActiveUtter = null;
     let commuteSleepInterval = null;
     let commuteEndAt = 0;
-    let commuteKeepAliveAudio = null;
-    let commuteKeepAliveUrl = null;
+    let commuteDirtyStats = false;
     let commuteMediaBound = false;
 
-    function buildSilentWavUrl() {
-      const sampleRate = 8000;
-      const numSamples = 8000; // 1s silence
-      const buf = new ArrayBuffer(44 + numSamples);
-      const view = new DataView(buf);
-      const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };
-      writeStr(0, "RIFF");
-      view.setUint32(4, 36 + numSamples, true);
-      writeStr(8, "WAVE");
-      writeStr(12, "fmt ");
-      view.setUint32(16, 16, true);
-      view.setUint16(20, 1, true);
-      view.setUint16(22, 1, true);
-      view.setUint32(24, sampleRate, true);
-      view.setUint32(28, sampleRate, true);
-      view.setUint16(32, 1, true);
-      view.setUint16(34, 8, true);
-      writeStr(36, "data");
-      view.setUint32(40, numSamples, true);
-      for (let i = 0; i < numSamples; i++) view.setUint8(44 + i, 128);
-      return URL.createObjectURL(new Blob([buf], { type: "audio/wav" }));
-    }
-
-    function ensureCommuteKeepAlive() {
-      if (navigator.audioSession && "type" in navigator.audioSession) {
-        try { navigator.audioSession.type = "playback"; } catch (e) {}
-      }
-      if (!commuteKeepAliveAudio) {
-        commuteKeepAliveUrl = buildSilentWavUrl();
-        const a = new Audio(commuteKeepAliveUrl);
-        a.loop = true;
-        a.preload = "auto";
-        a.volume = 0.01;
-        a.setAttribute("playsinline", "");
-        a.setAttribute("webkit-playsinline", "");
-        commuteKeepAliveAudio = a;
-      }
-      return commuteKeepAliveAudio;
-    }
-
     function startCommuteKeepAlive() {
+      // iOS 兼容：不再播放静音 <audio> 循环或改写 audioSession，避免与 speechSynthesis 抢占音频会话导致无声/卡死
       const statusEl = document.getElementById("commuteKeepAliveStatus");
-      try {
-        const a = ensureCommuteKeepAlive();
-        const p = a.play();
-        if (p && typeof p.then === "function") {
-          p.then(() => {
-            if (statusEl) statusEl.textContent = "锁屏控制：保活运行中 · 切屏后尽力保持会话";
-          }).catch(() => {
-            if (statusEl) statusEl.textContent = "锁屏控制：待手势激活（点击播放）";
-          });
-        } else if (statusEl) {
-          statusEl.textContent = "锁屏控制：保活运行中 · 切屏后尽力保持会话";
-        }
-      } catch (e) {
-        if (statusEl) statusEl.textContent = "锁屏控制：当前浏览器不支持静音保活";
-      }
+      if (statusEl) statusEl.textContent = "播放中 · 屏幕常亮已开启（iOS 兼容模式）";
     }
 
     function stopCommuteKeepAlive() {
-      if (commuteKeepAliveAudio) {
-        try { commuteKeepAliveAudio.pause(); } catch (e) {}
-      }
       const statusEl = document.getElementById("commuteKeepAliveStatus");
-      if (statusEl) statusEl.textContent = "锁屏控制：已就绪（离线静音保活）";
+      if (statusEl) statusEl.textContent = "播放引擎：iOS 兼容模式（无音频冲突）";
     }
 
     function bindCommuteMediaSessionHandlers() {
@@ -7550,17 +7492,28 @@
       updateCommuteMediaSession(item, enTxt);
     }
 
+    function flushCommuteStats() {
+      if (!commuteDirtyStats) return;
+      commuteDirtyStats = false;
+      try { updateDashboard(); renderSidebar(); } catch (e) {}
+    }
+
     function stopCommuteRadio() {
       commuteSession += 1;
       state.commutePlaying = false;
       clearTimeout(commuteStepTimer);
+      clearTimeout(commuteWatchdogTimer);
       commuteStepTimer = null;
+      commuteWatchdogTimer = null;
+      commuteActiveUtter = null;
+      activeUtterance = null;
       stopCommuteKeepAlive();
       releaseWakeLock();
       if ("mediaSession" in navigator) {
         try { navigator.mediaSession.playbackState = "paused"; } catch (e) {}
       }
       if ("speechSynthesis" in window) { try { window.speechSynthesis.cancel(); } catch (e) {} }
+      flushCommuteStats();
       const box = document.getElementById("commuteBox");
       if (box) box.classList.remove("is-playing");
       const ph = document.getElementById("commutePhase");
@@ -7571,8 +7524,26 @@
 
     function speakOneUtter(text, lang, rate, sess, onDone) {
       if (sess !== commuteSession) return;
+      clearTimeout(commuteWatchdogTimer);
+      commuteWatchdogTimer = null;
       if (!("speechSynthesis" in window)) { commuteStepTimer = setTimeout(onDone, 900); return; }
-      const u = new SpeechSynthesisUtterance(prepareSpeechText(text));
+      const clean = prepareSpeechText(text || "").trim();
+      if (!clean) { commuteStepTimer = setTimeout(onDone, 180); return; }
+
+      let settled = false;
+      const finish = () => {
+        if (settled || sess !== commuteSession) return;
+        settled = true;
+        clearTimeout(commuteWatchdogTimer);
+        commuteWatchdogTimer = null;
+        if (commuteActiveUtter === u) commuteActiveUtter = null;
+        if (activeUtterance === u) activeUtterance = null;
+        onDone();
+      };
+
+      const u = new SpeechSynthesisUtterance(clean);
+      commuteActiveUtter = u;
+      activeUtterance = u;
       if (lang === "zh") {
         const zv = getChineseVoice();
         if (zv) u.voice = zv;
@@ -7584,17 +7555,35 @@
         u.pitch = res.pitch;
       }
       u.rate = rate;
-      u.onend = () => { if (sess === commuteSession) onDone(); };
-      u.onerror = () => { if (sess === commuteSession) onDone(); };
-      try { window.speechSynthesis.speak(u); } catch (e) { commuteStepTimer = setTimeout(onDone, 800); }
+      u.onend = finish;
+      u.onerror = finish;
+
+      // 看门狗超时兜底：防止 iOS Safari 偶发丢失 onend 导致电台永久卡死
+      const estMs = Math.max(3500, Math.ceil((clean.length / Math.max(0.5, rate)) * 180) + 5000);
+      commuteWatchdogTimer = setTimeout(finish, Math.min(estMs, 35000));
+
+      try {
+        if (window.speechSynthesis.paused && typeof window.speechSynthesis.resume === "function") {
+          window.speechSynthesis.resume();
+        }
+        window.speechSynthesis.speak(u);
+      } catch (e) {
+        finish();
+      }
     }
 
     function playCommuteCurrent() {
       const deck = state.commuteDeck;
       if (!deck.length) return;
       clearTimeout(commuteStepTimer);
+      clearTimeout(commuteWatchdogTimer);
       commuteStepTimer = null;
-      if ("speechSynthesis" in window) { try { window.speechSynthesis.cancel(); } catch (e) {} }
+      commuteWatchdogTimer = null;
+      commuteActiveUtter = null;
+      activeUtterance = null;
+      const synth = "speechSynthesis" in window ? window.speechSynthesis : null;
+      const needCancelDelay = Boolean(synth && (synth.speaking || synth.pending));
+      if (synth && needCancelDelay) { try { synth.cancel(); } catch (e) {} }
       const sess = ++commuteSession;
       state.commutePlaying = true;
       startCommuteKeepAlive();
@@ -7604,8 +7593,7 @@
       const enTxt = useEx ? item.example : item.mainEn;
       const zhTxt = useEx ? (item.exampleZh || item.mainZh) : item.mainZh;
       recordStudiedItem(item.uid);
-      updateDashboard();
-      renderSidebar();
+      commuteDirtyStats = true;
       renderCommuteCard();
       const setPhase = txt => { const el = document.getElementById("commutePhase"); if (el) el.textContent = txt; };
       const next = (delayMs = 600) => {
@@ -7621,42 +7609,49 @@
         }, delayMs);
       };
 
-      const tpl = state.commuteTemplate;
-      if (tpl === "slow_norm_zh") {
-        setPhase("🐢 慢速英文 (0.75x)");
-        speakOneUtter(enTxt, "en", 0.75, sess, () => {
-          setPhase("▶ 常速英文 (1.0x)");
-          commuteStepTimer = setTimeout(() => speakOneUtter(enTxt, "en", 1.0, sess, () => {
-            setPhase("🇨🇳 中文释义");
-            commuteStepTimer = setTimeout(() => speakOneUtter(zhTxt, "zh", 1.0, sess, () => next(750)), 250);
-          }), 320);
-        });
-      } else if (tpl === "shadow_pause") {
-        setPhase("▶ 请听原声，随后开口跟读");
-        speakOneUtter(enTxt, "en", 1.0, sess, () => {
-          let remain = Math.ceil(computeRolePlayPauseMs(enTxt, 1.0) / 1000);
-          const countDown = () => {
-            if (sess !== commuteSession) return;
-            setPhase(`🎙️ 跟读留白 · 剩余 ${remain} 秒`);
-            if (remain <= 0) { next(300); return; }
-            remain -= 1;
-            commuteStepTimer = setTimeout(countDown, 1000);
-          };
-          countDown();
-        });
-      } else if (tpl === "en_only") {
-        setPhase("▶ 纯英第 1 遍");
-        speakOneUtter(enTxt, "en", 1.0, sess, () => {
-          setPhase("▶ 纯英第 2 遍");
-          commuteStepTimer = setTimeout(() => speakOneUtter(enTxt, "en", 1.0, sess, () => next(700)), 400);
-        });
-      } else {
-        setPhase("🌙 睡前舒缓英文 (0.85x)");
-        speakOneUtter(enTxt, "en", 0.85, sess, () => {
-          setPhase("🌙 中文释义");
-          commuteStepTimer = setTimeout(() => speakOneUtter(zhTxt, "zh", 0.92, sess, () => next(2000)), 400);
-        });
-      }
+      const startTpl = () => {
+        if (sess !== commuteSession) return;
+        const tpl = state.commuteTemplate;
+        if (tpl === "slow_norm_zh") {
+          setPhase("🐢 慢速英文 (0.75x)");
+          speakOneUtter(enTxt, "en", 0.75, sess, () => {
+            setPhase("▶ 常速英文 (1.0x)");
+            commuteStepTimer = setTimeout(() => speakOneUtter(enTxt, "en", 1.0, sess, () => {
+              setPhase("🇨🇳 中文释义");
+              commuteStepTimer = setTimeout(() => speakOneUtter(zhTxt, "zh", 1.0, sess, () => next(750)), 250);
+            }), 320);
+          });
+        } else if (tpl === "shadow_pause") {
+          setPhase("▶ 请听原声，随后开口跟读");
+          speakOneUtter(enTxt, "en", 1.0, sess, () => {
+            let remain = Math.ceil(computeRolePlayPauseMs(enTxt, 1.0) / 1000);
+            const countDown = () => {
+              if (sess !== commuteSession) return;
+              setPhase(`🎙️ 跟读留白 · 剩余 ${remain} 秒`);
+              if (remain <= 0) { next(300); return; }
+              remain -= 1;
+              commuteStepTimer = setTimeout(countDown, 1000);
+            };
+            countDown();
+          });
+        } else if (tpl === "en_only") {
+          setPhase("▶ 纯英第 1 遍");
+          speakOneUtter(enTxt, "en", 1.0, sess, () => {
+            setPhase("▶ 纯英第 2 遍");
+            commuteStepTimer = setTimeout(() => speakOneUtter(enTxt, "en", 1.0, sess, () => next(700)), 400);
+          });
+        } else {
+          setPhase("🌙 睡前舒缓英文 (0.85x)");
+          speakOneUtter(enTxt, "en", 0.85, sess, () => {
+            setPhase("🌙 中文释义");
+            commuteStepTimer = setTimeout(() => speakOneUtter(zhTxt, "zh", 0.92, sess, () => next(2000)), 400);
+          });
+        }
+      };
+
+      // iOS WebKit 黄金实践：刚 cancel() 完延迟 85ms 再 speak，避免新句被吞；队列空闲时同步触发保住用户手势
+      if (needCancelDelay) commuteStepTimer = setTimeout(startTpl, 85);
+      else startTpl();
     }
 
     function openCommuteModal() {
